@@ -7,6 +7,7 @@ VideoEditor (Windows向け)
 - 画像: リサイズ / クロップ / 回転 / 色調整 / ぼかし / 文字入れ / 形式変換
 UIは質素・シンプル優先。処理は ffmpeg (imageio-ffmpeg 同梱バイナリ) と Pillow。
 """
+import copy
 import json
 import math
 import os
@@ -33,7 +34,7 @@ except ImportError:  # start.bat が入れる想定。無い場合は案内し�
                          "python -m pip install Pillow imageio-ffmpeg")
     sys.exit(1)
 
-RELEASE = 1  # 公開配布のたびに +1 する (旧Release 20までがプレリリース)
+RELEASE = 2  # 公開配布のたびに +1 する (旧Release 20までがプレリリース)
 APP_NAME = f"VideoEditor Release {RELEASE}"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -2003,17 +2004,34 @@ class ClipEditorPanel(ttk.Frame):
         except (TypeError, ValueError):
             self.zoom = 30.0
         self._drag = None
+        self._undo_stack = []
+        self._redo_stack = []
 
         btns = ttk.Frame(self); btns.pack(fill="x")
-        ttk.Button(btns, text="動画を追加", command=self.add_files).pack(side="left")
-        ttk.Button(btns, text="削除", command=self.delete_selected).pack(side="left", padx=2)
-        ttk.Button(btns, text="複製", command=self.duplicate_selected).pack(side="left", padx=2)
-        ttk.Button(btns, text="再生位置で分割", command=self.split_at_playhead).pack(side="left", padx=2)
+        ttk.Button(btns, text="動画を追加", command=self.add_files,
+                   takefocus=0).pack(side="left")
+        ttk.Button(btns, text="削除", command=self.delete_selected,
+                   takefocus=0).pack(side="left", padx=2)
+        ttk.Button(btns, text="複製", command=self.duplicate_selected,
+                   takefocus=0).pack(side="left", padx=2)
+        ttk.Button(btns, text="再生位置で分割", command=self.split_at_playhead,
+                   takefocus=0).pack(side="left", padx=2)
+        self.undo_btn = ttk.Button(btns, text="↩ 戻す", command=self.undo,
+                                   takefocus=0, state="disabled")
+        self.undo_btn.pack(side="left", padx=(10, 2))
+        self.redo_btn = ttk.Button(btns, text="やり直し ↪", command=self.redo,
+                                   takefocus=0, state="disabled")
+        self.redo_btn.pack(side="left", padx=2)
+        ttk.Button(btns, text="タイムライン保存", command=self.save_timeline,
+                   takefocus=0).pack(side="left", padx=(10, 2))
+        ttk.Button(btns, text="開く", command=self.load_timeline,
+                   takefocus=0).pack(side="left", padx=2)
         ttk.Label(btns, text="ズーム").pack(side="left", padx=(10, 2))
         self.zoom_var = tk.DoubleVar(value=self.zoom)
         ttk.Scale(btns, from_=3, to=200, variable=self.zoom_var, length=140,
                   command=self._on_zoom).pack(side="left")
-        ttk.Button(btns, text="全体表示", command=self.fit_zoom).pack(side="left", padx=2)
+        ttk.Button(btns, text="全体表示", command=self.fit_zoom,
+                   takefocus=0).pack(side="left", padx=2)
         self.total_var = tk.StringVar(value="合計 0:00.00 / 0クリップ")
         ttk.Label(btns, textvariable=self.total_var).pack(side="right")
 
@@ -2023,7 +2041,7 @@ class ClipEditorPanel(ttk.Frame):
         ttk.Entry(url_row, textvariable=self.url_var).pack(
             side="left", fill="x", expand=True, padx=4)
         self.url_btn = ttk.Button(url_row, text="URLから追加",
-                                  command=self.add_from_url)
+                                  command=self.add_from_url, takefocus=0)
         self.url_btn.pack(side="left")
         ttk.Label(url_row, text="Twitchクリップ等 (VODは ?t= から60秒)",
                   foreground="#555555").pack(side="left", padx=6)
@@ -2045,6 +2063,10 @@ class ClipEditorPanel(ttk.Frame):
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<Shift-MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Control-MouseWheel>", self._on_wheel)
+        self.bind_all("<Control-KeyPress-z>", self._on_undo_key, add="+")
+        self.bind_all("<Control-KeyPress-Z>", self._on_undo_key, add="+")
+        self.bind_all("<Control-KeyPress-y>", self._on_undo_key, add="+")
         self.canvas.bind("<Configure>", lambda _e: self.draw())
 
         edit = ttk.Frame(self); edit.pack(fill="x", pady=(4, 0))
@@ -2059,22 +2081,166 @@ class ClipEditorPanel(ttk.Frame):
         ttk.Combobox(edit, textvariable=self.clip_speed, width=7,
                      values=["0.25", "0.5", "1.0", "1.5", "2.0", "3.0", "4.0"]
                      ).grid(row=0, column=5)
-        ttk.Button(edit, text="適用", command=self.apply_clip).grid(
+        ttk.Button(edit, text="適用", command=self.apply_clip,
+                   takefocus=0).grid(
             row=0, column=6, padx=4)
         ttk.Label(edit, text="ドラッグ: 本体=入れ替え / 左右の端=カット / "
                              "ルーラー=再生位置",
                   foreground="#555555").grid(row=0, column=7, sticky="w", padx=8)
         self.after(150, self._poll)
 
+
+    # ---- Undo/Redo ----
+    def _snapshot(self):
+        return (copy.deepcopy(self.clips), self.selected, self.playhead)
+
+    def _push_undo(self, snapshot=None):
+        self._undo_stack.append(snapshot or self._snapshot())
+        self._undo_stack = self._undo_stack[-50:]
+        self._redo_stack.clear()
+        self._update_history_buttons()
+
+    def _update_history_buttons(self):
+        if hasattr(self, "undo_btn"):
+            self.undo_btn.config(
+                state="normal" if self._undo_stack else "disabled")
+            self.redo_btn.config(
+                state="normal" if self._redo_stack else "disabled")
+
+    def _restore(self, snapshot):
+        clips, selected, playhead = snapshot
+        self.clips[:] = copy.deepcopy(clips)  # リストの同一性を保つ
+        self.selected = selected if self.clips else None
+        if self.selected is not None:
+            self.selected = max(0, min(self.selected, len(self.clips) - 1))
+        self.playhead = max(0.0, min(playhead, self.total_duration()))
+        self.refresh()
+        self._preview_at_playhead()
+        self._update_history_buttons()
+
+    def undo(self):
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self._snapshot())
+        self._restore(self._undo_stack.pop())
+        self.status_var.set("戻しました (Ctrl+Yでやり直し)")
+
+    def redo(self):
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self._snapshot())
+        self._restore(self._redo_stack.pop())
+        self.status_var.set("やり直しました")
+
+    def _on_undo_key(self, event):
+        if not self.winfo_ismapped():
+            return None
+        focus = self.focus_get()
+        if focus is not None and focus.winfo_class() in (
+                "Entry", "TEntry", "Text"):
+            return None
+        if event.keysym.lower() == "y" or (event.state & 0x0001):
+            self.redo()
+        else:
+            self.undo()
+        return "break"
+
+    # ---- タイムライン保存/読み込み ----
+    def save_timeline(self):
+        if not self.clips:
+            messagebox.showwarning("保存できません", "クリップがありません")
+            return
+        dst = filedialog.asksaveasfilename(
+            title="タイムラインを保存",
+            initialfile="timeline.vetimeline.json",
+            initialdir=dialog_dir("export_folder"),
+            defaultextension=".json",
+            filetypes=[("VideoEditorタイムライン", "*.vetimeline.json"),
+                       ("JSON", "*.json"), ("すべて", "*.*")])
+        if not dst:
+            return
+        data = {
+            "app": "VideoEditor", "kind": "timeline", "version": 1,
+            "playhead": self.playhead, "zoom": self.zoom,
+            "selected": self.selected,
+            "clips": [{k: c.get(k) for k in
+                       ("name", "path", "in", "duration", "speed", "gap")}
+                      for c in self.clips],
+        }
+        try:
+            with open(dst, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+            self.status_var.set(f"タイムラインを保存しました: {os.path.basename(dst)}")
+        except Exception as e:
+            messagebox.showerror("保存失敗", str(e))
+
+    def load_timeline(self):
+        src = filedialog.askopenfilename(
+            title="タイムラインを開く",
+            initialdir=dialog_dir("open_folder"),
+            filetypes=[("VideoEditorタイムライン", "*.vetimeline.json *.json"),
+                       ("すべて", "*.*")])
+        if not src:
+            return
+        try:
+            with open(src, encoding="utf-8") as f:
+                data = json.load(f)
+            raw_clips = data["clips"]
+        except Exception as e:
+            messagebox.showerror("読み込み失敗",
+                                 f"タイムラインファイルを読めませんでした:\n{e}")
+            return
+        folder = os.path.dirname(os.path.abspath(src))
+        clips, missing = [], 0
+        for raw in raw_clips:
+            path = raw.get("path") or ""
+            if path and not os.path.exists(path):
+                # プロジェクトと同じフォルダ / downloads から名前で探す
+                for cand_dir in (folder, os.path.join(folder, "downloads"),
+                                 os.path.join(APP_DIR, "downloads")):
+                    cand = os.path.join(cand_dir, os.path.basename(path))
+                    if os.path.exists(cand):
+                        path = cand
+                        break
+            if path and not os.path.exists(path) and not raw.get("gap"):
+                missing += 1
+            clips.append({
+                "name": raw.get("name") or os.path.basename(path) or "(空白)",
+                "path": path,
+                "in": float(raw.get("in") or 0.0),
+                "duration": max(0.01, float(raw.get("duration") or 0.01)),
+                "speed": float(raw.get("speed") or 1.0),
+                "gap": bool(raw.get("gap")),
+            })
+        self._push_undo()
+        self.clips[:] = clips
+        self.selected = data.get("selected")
+        if self.selected is None or not (0 <= self.selected < len(clips)):
+            self.selected = 0 if clips else None
+        self.playhead = max(0.0, min(float(data.get("playhead") or 0.0),
+                                     self.total_duration()))
+        if data.get("zoom"):
+            self.zoom = max(3.0, min(200.0, float(data["zoom"])))
+            self.zoom_var.set(self.zoom)
+        self.refresh()
+        self._preview_at_playhead()
+        self.status_var.set(
+            f"タイムラインを読み込みました: {len(clips)}クリップ"
+            + (f" / 素材なし {missing}件 (赤表示)" if missing else ""))
+
     # ---- 外部API ----
     def set_clips(self, clips):
         self.clips = clips
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._update_history_buttons()
         self.selected = 0 if clips else None
         self.playhead = 0.0
         self.refresh()
         self._preview_at_playhead()
 
     def add_clip(self, clip):
+        self._push_undo()
         self.clips.append(clip)
         self.selected = len(self.clips) - 1
         self.playhead = self._clip_start(self.selected)
@@ -2086,6 +2252,7 @@ class ClipEditorPanel(ttk.Frame):
         self.total_var.set(f"合計 {fmt_time(total)} / {len(self.clips)}クリップ"
                            f"  再生位置 {fmt_time(self.playhead)}")
         self._sync_edit_fields()
+        self._update_history_buttons()
         self.draw()
         if self.on_change:
             self.on_change()
@@ -2162,9 +2329,26 @@ class ClipEditorPanel(ttk.Frame):
                        fill="#ff4a4a", width=2)
         cv.create_polygon(px - 6, 0, px + 6, 0, px, 9, fill="#ff4a4a")
 
-    def _on_zoom(self, _=None):
-        self.zoom = max(3.0, self.zoom_var.get())
+    def _set_zoom(self, new_zoom):
+        """再生バーの画面上の位置を保ったままズームする。
+        再生バーが画面外なら中央に寄せる。"""
+        new_zoom = max(3.0, min(200.0, new_zoom))
+        if abs(new_zoom - self.zoom) < 1e-9:
+            return
+        cw = max(50, self.canvas.winfo_width())
+        view_left = self.canvas.canvasx(0)
+        screen_x = self.playhead * self.zoom - view_left
+        if screen_x < 0 or screen_x > cw:
+            screen_x = cw / 2
+        self.zoom = new_zoom
+        self.zoom_var.set(self.zoom)
         self.draw()
+        total_w = max(cw, int(self.total_duration() * self.zoom) + 80)
+        target_left = self.playhead * self.zoom - screen_x
+        self.canvas.xview_moveto(max(0.0, min(1.0, target_left / total_w)))
+
+    def _on_zoom(self, _=None):
+        self._set_zoom(self.zoom_var.get())
 
     def fit_zoom(self):
         total = self.total_duration()
@@ -2176,13 +2360,11 @@ class ClipEditorPanel(ttk.Frame):
             self.draw()
 
     def _on_wheel(self, event):
-        if event.state & 0x0001:  # Shift: ズーム
+        if event.state & 0x0005:  # Ctrl or Shift: 再生バー基準ズーム
             factor = 1.15 if event.delta > 0 else 1 / 1.15
-            self.zoom = max(3.0, min(200.0, self.zoom * factor))
-            self.zoom_var.set(self.zoom)
-            self.draw()
-        else:
-            self.canvas.xview_scroll(-1 if event.delta > 0 else 1, "units")
+            self._set_zoom(self.zoom * factor)
+            return "break"
+        self.canvas.xview_scroll(-1 if event.delta > 0 else 1, "units")
 
     # ---- マウス操作 ----
     def _pos(self, event):
@@ -2229,10 +2411,12 @@ class ClipEditorPanel(ttk.Frame):
             src_dur = c.get("_src_dur") or probe_media(c["path"])["duration"]
             c["_src_dur"] = src_dur
             self._drag = {"kind": "trim", "index": i, "edge": edge,
-                          "start_x": x, "orig": dict(c), "src_dur": src_dur}
+                          "start_x": x, "orig": dict(c), "src_dur": src_dur,
+                          "undo": self._snapshot()}
         else:
             self._drag = {"kind": "move", "index": i, "start_x": x,
-                          "insert": i, "insert_x": None, "moved": False}
+                          "insert": i, "insert_x": None, "moved": False,
+                          "undo": self._snapshot()}
             self._set_playhead(self._clip_start(i) + offset / self.zoom,
                                preview=False)
         self.refresh()
@@ -2267,14 +2451,20 @@ class ClipEditorPanel(ttk.Frame):
         drag, self._drag = self._drag, None
         if drag["kind"] == "move" and drag.get("moved"):
             i, insert = drag["index"], drag["insert"]
-            clip = self.clips.pop(i)
             if insert > i:
                 insert -= 1
+            if insert != i:
+                self._push_undo(drag.get("undo"))
+            clip = self.clips.pop(i)
             self.clips.insert(insert, clip)
             self.selected = insert
             self.playhead = self._clip_start(insert)
             self.status_var.set(f"クリップ {i + 1} を {insert + 1} 番目へ移動しました")
         elif drag["kind"] == "trim":
+            c = self.clips[drag["index"]]
+            if (abs(c["in"] - drag["orig"]["in"]) > 1e-9
+                    or abs(c["duration"] - drag["orig"]["duration"]) > 1e-9):
+                self._push_undo(drag.get("undo"))
             self._preview_at_playhead()
         self.refresh()
 
@@ -2315,12 +2505,16 @@ class ClipEditorPanel(ttk.Frame):
         paths = filedialog.askopenfilenames(
             title="動画を追加", filetypes=VIDEO_TYPES,
             initialdir=dialog_dir("open_folder"))
+        new_clips = []
         for p in paths:
             info = probe_media(p)
             if info["duration"] > 0:
                 clip = _clip(p, 0.0, info["duration"], 1.0, os.path.basename(p))
                 clip["_src_dur"] = info["duration"]
-                self.clips.append(clip)
+                new_clips.append(clip)
+        if new_clips:
+            self._push_undo()
+            self.clips.extend(new_clips)
         if paths:
             self.selected = len(self.clips) - 1
             self.playhead = self._clip_start(self.selected)
@@ -2367,6 +2561,7 @@ class ClipEditorPanel(ttk.Frame):
 
     def delete_selected(self):
         if self.selected is not None and self.clips:
+            self._push_undo()
             del self.clips[self.selected]
             self.selected = min(self.selected, len(self.clips) - 1) \
                 if self.clips else None
@@ -2376,7 +2571,9 @@ class ClipEditorPanel(ttk.Frame):
 
     def duplicate_selected(self):
         if self.selected is not None and self.clips:
-            self.clips.insert(self.selected + 1, dict(self.clips[self.selected]))
+            self._push_undo()
+            self.clips.insert(self.selected + 1,
+                              copy.deepcopy(self.clips[self.selected]))
             self.selected += 1
             self.refresh()
 
@@ -2400,6 +2597,7 @@ class ClipEditorPanel(ttk.Frame):
         if end <= start:
             messagebox.showwarning("範囲エラー", "終了は開始より後にしてください")
             return
+        self._push_undo()
         c["in"], c["speed"] = start, speed
         c["duration"] = (end - start) / speed
         self.refresh()
@@ -2411,6 +2609,7 @@ class ClipEditorPanel(ttk.Frame):
             if acc < self.playhead < acc + c["duration"]:
                 result = split_clip(self.clips, i, self.playhead - acc)
                 if result is not None:
+                    self._push_undo()
                     self.clips[:] = result
                     self.selected = i + 1
                     self.status_var.set("再生位置で分割しました")
@@ -2422,7 +2621,8 @@ class ClipEditorPanel(ttk.Frame):
 
 
 
-def timeline_play_segments(clips, pos, fps=30, width=960, height=540):
+def timeline_play_segments(clips, pos, fps=30, width=960, height=540,
+                           volume=1.0):
     """再生位置から末尾までの再生区間リスト (空白/素材なしは黒画面)。"""
     if not clips:
         return []
@@ -2444,6 +2644,7 @@ def timeline_play_segments(clips, pos, fps=30, width=960, height=540):
             "speed": c["speed"],
             "timeline_start": acc + offset,
             "fps": fps or 30, "width": width or 960, "height": height or 540,
+            "volume": volume,
         })
         acc = end
     return segments
@@ -2456,21 +2657,26 @@ class ZoomPreview(ttk.Frame):
         super().__init__(master)
         bar = ttk.Frame(self); bar.pack(fill="x", pady=(0, 4))
         self.play_btn = ttk.Button(bar, text="▶ 再生 (Space)",
-                                   command=on_play)
+                                   command=on_play, takefocus=0)
         self.play_btn.pack(side="left")
-        ttk.Button(bar, text="フィット", command=self.set_fit).pack(
+        ttk.Button(bar, text="フィット", command=self.set_fit,
+                   takefocus=0).pack(
             side="left", padx=(10, 2))
-        ttk.Button(bar, text="－", width=3,
+        ttk.Button(bar, text="－", width=3, takefocus=0,
                    command=lambda: self.zoom_by(1 / 1.25)).pack(side="left")
         self.zoom_var = tk.StringVar(value="フィット")
         ttk.Label(bar, textvariable=self.zoom_var, width=9,
                   anchor="center").pack(side="left")
-        ttk.Button(bar, text="＋", width=3,
+        ttk.Button(bar, text="＋", width=3, takefocus=0,
                    command=lambda: self.zoom_by(1.25)).pack(side="left")
-        ttk.Button(bar, text="100%", command=lambda: self.set_zoom(1.0)).pack(
+        ttk.Button(bar, text="100%", takefocus=0,
+                   command=lambda: self.set_zoom(1.0)).pack(
             side="left", padx=2)
         ttk.Label(bar, text="ホイール: 拡大縮小 / ドラッグ: 移動",
                   foreground="#555555").pack(side="left", padx=8)
+        self.fps_var = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.fps_var,
+                  foreground="#555555").pack(side="right", padx=4)
         body = ttk.Frame(self); body.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(body, bg="#111111", highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
@@ -2485,6 +2691,10 @@ class ZoomPreview(ttk.Frame):
         body.rowconfigure(0, weight=1)
         self._image = None
         self._photo = None
+        self._item = None
+        self._last_size = None
+        self._fps_count = 0
+        self._fps_since = time.monotonic()
         self.zoom = None          # None = フィット、それ以外は原寸比
         self._resize_after = None
         self.canvas.bind("<Configure>", self._on_configure)
@@ -2501,9 +2711,21 @@ class ZoomPreview(ttk.Frame):
     def set_playing(self, playing):
         self.play_btn.config(text="⏸ 一時停止 (Space)" if playing
                              else "▶ 再生 (Space)")
+        self._fps_count = 0
+        self._fps_since = time.monotonic()
+        if not playing:
+            self.fps_var.set("")
 
     def set_image(self, image, fast=False):
         self._image = image
+        if fast:
+            self._fps_count += 1
+            now = time.monotonic()
+            if now - self._fps_since >= 0.5:
+                fps = self._fps_count / (now - self._fps_since)
+                self.fps_var.set(f"表示 {fps:.0f}fps")
+                self._fps_count = 0
+                self._fps_since = now
         self._render(fast=fast)
 
     def _fit_scale(self):
@@ -2529,9 +2751,16 @@ class ZoomPreview(ttk.Frame):
         ch = max(50, self.canvas.winfo_height())
         x = max(0, (cw - dw) // 2)
         y = max(0, (ch - dh) // 2)
-        self.canvas.delete("all")
-        self.canvas.create_image(x, y, anchor="nw", image=self._photo)
-        self.canvas.config(scrollregion=(0, 0, max(dw, cw), max(dh, ch)))
+        if self._item is None:
+            self._item = self.canvas.create_image(
+                x, y, anchor="nw", image=self._photo)
+        else:
+            self.canvas.itemconfig(self._item, image=self._photo)
+            self.canvas.coords(self._item, x, y)
+        size = (max(dw, cw), max(dh, ch))
+        if size != self._last_size:
+            self._last_size = size
+            self.canvas.config(scrollregion=(0, 0, size[0], size[1]))
         self.zoom_var.set("フィット" if self.zoom is None
                           else f"{self.zoom * 100:.0f}%")
 
@@ -2566,22 +2795,46 @@ class ZoomPreview(ttk.Frame):
 
 
 class PreviewPlaybackMixin:
-    """補完なし・等倍・音声なしのプレビュー再生。
+    """補完なしのプレビュー再生 (音声付き)。
     使う側は _play_segments() で区間リストを返し、self.preview を持つ。"""
     def init_playback(self):
         self._play_queue = queue.Queue()
         self._playing = False
         self._play_proc = None
+        self._audio_proc = None
         self._play_stop = threading.Event()
         self.bind_all("<KeyPress-space>", self._on_space_key, add="+")
-        self.after(30, self._poll_play_queue)
+        self.bind_all("<KeyRelease-space>", self._on_space_release, add="+")
+        self.bind_all("<ButtonRelease-1>", self._on_any_click, add="+")
+        self.after(8, self._poll_play_queue)
 
-    def _on_space_key(self, _event=None):
+    def _space_is_playback(self):
+        if not self.winfo_ismapped():
+            return False
+        focus = self.focus_get()
+        return not (focus is not None and focus.winfo_class() in (
+            "Entry", "TEntry", "Text", "Spinbox", "TSpinbox"))
+
+    def _on_any_click(self, event):
+        # ボタンクリック後にフォーカスをプレビューへ移し、
+        # スペースでそのボタンが再実行されないようにする
         if not self.winfo_ismapped():
             return None
-        focus = self.focus_get()
-        if focus is not None and focus.winfo_class() in (
-                "Entry", "TEntry", "Text", "Spinbox", "TSpinbox"):
+        try:
+            cls = event.widget.winfo_class()
+        except Exception:
+            return None
+        if cls in ("TButton", "Button", "TCheckbutton", "Checkbutton",
+                   "TRadiobutton", "Radiobutton"):
+            self.after_idle(lambda: self.preview.canvas.focus_set())
+        return None
+
+    def _on_space_release(self, _event=None):
+        # フォーカス中のボタンがスペース解放で実行されるのを防ぐ
+        return "break" if self._space_is_playback() else None
+
+    def _on_space_key(self, _event=None):
+        if not self._space_is_playback():
             return None
         self.toggle_play()
         return "break"
@@ -2606,6 +2859,7 @@ class PreviewPlaybackMixin:
     def stop_playback(self):
         self._play_stop.set()
         self._playing = False
+        self._stop_audio()
         if self._play_proc is not None:
             try:
                 self._play_proc.kill()
@@ -2643,7 +2897,7 @@ class PreviewPlaybackMixin:
             self._playing = False
             self.preview.set_playing(False)
             self._on_play_finished()
-        self.after(30, self._poll_play_queue)
+        self.after(8, self._poll_play_queue)
 
     def _on_play_position(self, _pos):
         pass
@@ -2651,28 +2905,99 @@ class PreviewPlaybackMixin:
     def _on_play_finished(self):
         pass
 
+    def _prepare_segment_audio(self, seg, out_path):
+        """区間の音声をwavに切り出す。無音区間は None。"""
+        volume = seg.get("volume", 1.0)
+        path = seg.get("path")
+        if volume <= 0 or not path or not os.path.exists(path):
+            return None
+        if not probe_media(path).get("has_audio"):
+            return None
+        duration = max(0.01, seg["duration"])
+        speed = seg.get("speed") or 1.0
+        af = atempo_chain(speed)
+        if abs(volume - 1.0) > 1e-6:
+            af.append(f"volume={volume:.3f}")
+        af += ["aresample=48000", f"apad=whole_dur={duration:.3f}",
+               f"atrim=end={duration:.3f}"]
+        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+               "-ss", f"{seg.get('start', 0):.3f}",
+               "-t", f"{duration * speed:.3f}", "-i", path,
+               "-vn", "-af", ",".join(af), "-ac", "2",
+               "-c:a", "pcm_s16le", out_path]
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=120,
+                               creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            return None
+        if p.returncode == 0 and os.path.exists(out_path) \
+                and os.path.getsize(out_path) > 1000:
+            return out_path
+        return None
+
+    def _start_audio(self, path):
+        if not path:
+            return
+        try:
+            if sys.platform.startswith("win"):
+                import winsound
+                winsound.PlaySound(path, winsound.SND_FILENAME
+                                   | winsound.SND_ASYNC)
+            elif sys.platform == "darwin":
+                self._audio_proc = subprocess.Popen(
+                    ["afplay", path], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+            elif shutil.which("ffplay"):
+                self._audio_proc = subprocess.Popen(
+                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
+                     path], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    def _stop_audio(self):
+        try:
+            if sys.platform.startswith("win"):
+                import winsound
+                winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+        if self._audio_proc is not None:
+            try:
+                self._audio_proc.kill()
+            except Exception:
+                pass
+            self._audio_proc = None
+
     def _play_thread(self, segments):
         completed = False
+        tmp = make_temp_dir("media_editor_preview_")
         try:
-            for seg in segments:
+            for i, seg in enumerate(segments):
                 if self._play_stop.is_set():
                     return
-                if not self._play_segment(seg):
+                audio = self._prepare_segment_audio(
+                    seg, os.path.join(tmp, f"seg{i:04d}.wav"))
+                if self._play_stop.is_set():
+                    return
+                if not self._play_segment(seg, audio):
                     return
             completed = True
         finally:
+            self._stop_audio()
+            cleanup_temp_dir(tmp)
             self._play_proc = None
             if completed and not self._play_stop.is_set():
                 self._play_queue.put(("ended",))
 
-    def _play_segment(self, seg):
+    def _play_segment(self, seg, audio_path=None):
         fps = max(1.0, min(60.0, seg.get("fps") or 30.0))
         src_w = seg.get("width") or 960
         src_h = seg.get("height") or 540
-        width = min(960, src_w)
+        width = min(768, src_w)
         height = max(2, int(width * src_h / max(1, src_w)) // 2 * 2)
-        if height > 720:
-            height = 720
+        if height > 432:
+            height = 432
             width = max(2, int(height * src_w / max(1, src_h)) // 2 * 2)
         duration = max(0.01, seg["duration"])
         speed = seg.get("speed") or 1.0
@@ -2696,6 +3021,7 @@ class PreviewPlaybackMixin:
         self._play_proc = proc
         frame_bytes = width * height * 3
         index = 0
+        self._start_audio(audio_path)
         started = time.monotonic()
         try:
             while not self._play_stop.is_set():
@@ -2713,6 +3039,7 @@ class PreviewPlaybackMixin:
                 elif wait < -0.5:
                     started = time.monotonic() - index / fps
         finally:
+            self._stop_audio()
             try:
                 proc.kill()
             except Exception:
@@ -2835,7 +3162,9 @@ class VideoTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
         if not self.path:
             self._play_mode = "timeline"
             return timeline_play_segments(
-                self.clip_panel.clips, self.clip_panel.playhead)
+                self.clip_panel.clips, self.clip_panel.playhead,
+                volume=(0.0 if self.vars["mute"].get()
+                        else self.vars["volume"].get() / 100.0))
         self._play_mode = "single"
         start = parse_time_input(self.start_var.get(), 0.0)
         end = parse_time_input(self.end_var.get(),
@@ -2849,7 +3178,9 @@ class VideoTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
                  "speed": 1.0, "timeline_start": pos,
                  "fps": self.info.get("fps") or 30,
                  "width": self.info.get("width") or 960,
-                 "height": self.info.get("height") or 540}]
+                 "height": self.info.get("height") or 540,
+                 "volume": (0.0 if self.vars["mute"].get()
+                            else self.vars["volume"].get() / 100.0)}]
 
     def _on_play_position(self, pos):
         if getattr(self, "_play_mode", "single") == "timeline":
@@ -3127,7 +3458,8 @@ class ResolveTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
         return timeline_play_segments(
             self.clip_panel.clips, self.clip_panel.playhead,
             fps=tl.get("fps") or 30, width=tl.get("width") or 960,
-            height=tl.get("height") or 540)
+            height=tl.get("height") or 540,
+            volume=self.vars["volume"].get() / 100.0)
 
     def _on_play_position(self, pos):
         now = time.time()

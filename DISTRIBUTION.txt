@@ -14,8 +14,8 @@ exeはあなたのPCで作らなくても、GitHub Actions (Windows) が自動�
      (ただし相手もGitHubアカウントと招待が必要)
    - リンクを渡すだけで誰でも落とせるようにする場合: Public
 4. GitHubの自分のリポジトリページで Releases > Draft a new release
-   - Choose a tag に v1 のように入力して Create new tag
-   - タイトルは VideoEditor Release 1 など
+   - Choose a tag に v2 のように入力して Create new tag
+   - タイトルは VideoEditor Release 2 など
    - Publish release を押す
 5. 数分待つと Actions が exe を作って、そのReleaseに
    VideoEditor.exe と VideoEditor-source.zip が自動で添付されます
@@ -36,5 +36,5 @@ exeはあなたのPCで作らなくても、GitHub Actions (Windows) が自動�
   自由に再配布・改変してよい形にしたい場合は MIT License などを
   追加してください (GitHubの Add file > Create new file で
   LICENSE と入力するとテンプレートが選べます)。
-・新しい版を配るときは、変更をコミットして v2 のような
+・新しい版を配るときは、変更をコミットして v3 のような
   新しいタグでReleaseを作るだけです。
