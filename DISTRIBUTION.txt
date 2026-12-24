@@ -1,0 +1,40 @@
+VideoEditor を GitHub で配る手順
+================================
+
+おすすめは「GitHubのReleasesにexeを置いてリンクを渡す」方法です。
+相手はPython不要で、VideoEditor.exe をダウンロードして実行するだけです。
+exeはあなたのPCで作らなくても、GitHub Actions (Windows) が自動で作ります。
+このフォルダにはその設定 (.github/workflows/build.yml) が入っています。
+
+1. GitHubアカウントを作る (持っていれば不要)
+2. GitHub Desktop (https://desktop.github.com) を入れる
+3. GitHub Desktop で File > Add local repository からこのフォルダを選び、
+   「create a repository」→ Publish repository で公開する
+   - 知り合いだけに渡したい場合: Private にする
+     (ただし相手もGitHubアカウントと招待が必要)
+   - リンクを渡すだけで誰でも落とせるようにする場合: Public
+4. GitHubの自分のリポジトリページで Releases > Draft a new release
+   - Choose a tag に v1 のように入力して Create new tag
+   - タイトルは VideoEditor Release 1 など
+   - Publish release を押す
+5. 数分待つと Actions が exe を作って、そのReleaseに
+   VideoEditor.exe と VideoEditor-source.zip が自動で添付されます
+6. ReleaseページのURLを知り合いに渡す
+
+注意点
+------
+・exeは署名がないため、初回起動時にWindows SmartScreenの警告が出ます。
+  「詳細情報」→「実行」で起動できます。事前に伝えておくと親切です。
+・RIFE (AI補完) 本体はサイズが大きいため含まれていません。
+  使う人は rife-ncnn-vulkan のフォルダを exe と同じ場所に置いてください。
+・設定ファイル (media_editor_config.json) や downloads フォルダは
+  exeと同じ場所に作られます。個人の設定が入ったファイルは
+  リポジトリに上げないでください (.gitignore で除外済み)。
+・ソースzip版 (VideoEditor-source.zip) は Python が必要です。
+  exe版だけで十分なら、Releaseから消しても構いません。
+・ライセンスファイルが無い場合、著作権は作者に残ります。
+  自由に再配布・改変してよい形にしたい場合は MIT License などを
+  追加してください (GitHubの Add file > Create new file で
+  LICENSE と入力するとテンプレートが選べます)。
+・新しい版を配るときは、変更をコミットして v2 のような
+  新しいタグでReleaseを作るだけです。

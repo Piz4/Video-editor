@@ -1,0 +1,9 @@
+media_editor_config.json
+downloads/
+rife/
+ffmpeg.exe
+crash_log.txt
+__pycache__/
+dist/
+build/
+*.spec
