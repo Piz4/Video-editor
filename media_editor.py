@@ -34,7 +34,7 @@ except ImportError:  # start.bat が入れる想定。無い場合は案内し�
                          "python -m pip install Pillow imageio-ffmpeg")
     sys.exit(1)
 
-RELEASE = 2  # 公開配布のたびに +1 する (旧Release 20までがプレリリース)
+RELEASE = 3  # 公開配布のたびに +1 する (旧Release 20までがプレリリース)
 APP_NAME = f"VideoEditor Release {RELEASE}"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -76,6 +76,8 @@ CONFIG_DEFAULTS = {
     "frame_format": "JPEG 高画質",
     "encoder": "CPU (x264)",
     "blend_count": "自動",
+    "blur_mode": "均等",          # 均等 / ブラーモード (残像)
+    "blur_decay": "標準",         # ブラーモードの減衰: 弱い / 標準 / 強い
     "blur_fps": "なし",
     "download_height": "1080",      # URLダウンロードの最大高さ (0=制限なし)
     "open_folder_on_done": False,
@@ -242,6 +244,21 @@ def blend_frames(src_fps, out_fps, speed, blur, blend_count=0):
     return max(1, min(64, n)), step
 
 
+def tmix_weights(n, blur_mode="equal", blur_decay=2.5):
+    """tmix の weights 文字列 (古いフレーム → 新しいフレームの順)。
+    equal: 全フレーム均等。decay (ブラーモード): 最新を一番濃くし、
+    古いフレームほど指数的に薄くして残像にする。本体の動きは最新
+    フレームが支配するので、fps感を落とさずに尾だけ付けられる。
+    blur_decay は最古/最新の重み比を決める係数 (大きいほど減衰が強い)。"""
+    if n < 2:
+        return "1"
+    if blur_mode != "decay":
+        return " ".join(["1"] * n)
+    k = max(0.1, min(8.0, float(blur_decay or 2.5)))
+    return " ".join(f"{math.exp(-k * (n - 1 - i) / (n - 1)):.6g}"
+                    for i in range(n))
+
+
 def interp_filter_part(eff_fps, step, interp):
     """コマが足りない (step<1: 出力fps > 元fps×速度) ときの補完フィルタ。
     interp: none=複製 / blend=前後ブレンド / mci=モーション補完(ffmpeg) /
@@ -256,7 +273,8 @@ def interp_filter_part(eff_fps, step, interp):
 
 
 def blur_via_interp_parts(src_fps, eff_fps, speed, blur, blend_count, blur_fps,
-                          interp, setpts_part):
+                          interp, setpts_part, blur_mode="equal",
+                          blur_decay=2.5):
     """低fps素材を一度中間fpsまで補完してから混ぜて戻すブラー。
     例: 60fps素材を240fpsに補完 → 4フレーム混ぜて60fpsに戻すと
     シャッターブラーのような残像が付く。不要な条件では None。
@@ -276,14 +294,15 @@ def blur_via_interp_parts(src_fps, eff_fps, speed, blur, blend_count, blur_fps,
     else:  # blend / none / rife(タイムラインではブレンドに落とす)
         parts.append(f"minterpolate=fps={blur_fps:.3f}:mi_mode=blend")
     if n >= 2:
-        weights = " ".join(["1"] * n)
+        weights = tmix_weights(n, blur_mode, blur_decay)
         parts.append(f"tmix=frames={n}:weights='{weights}'")
     parts.append(f"fps={eff_fps:.3f}")
     return parts, n
 
 def build_video_filter(src_fps, out_fps, speed=1.0, blur=True, blend_count=0,
                        width=0, crop="", fmt="mp4", target_size=None,
-                       interp="blend", blur_fps=0):
+                       interp="blend", blur_fps=0, blur_mode="equal",
+                       blur_decay=2.5):
     """単体動画用の -vf 文字列と情報を返す。
     順序: クロップ/スケール → tmix(ブラー) → setpts(速度) → fps(圧縮)"""
     eff_fps = out_fps if out_fps and out_fps > 0 else (src_fps or 30.0)
@@ -302,13 +321,14 @@ def build_video_filter(src_fps, out_fps, speed=1.0, blur=True, blend_count=0,
     n, step = blend_frames(src_fps, eff_fps, speed, blur, blend_count)
     setpts_part = f"setpts=PTS/{speed:.6f}" if abs(speed - 1.0) > 1e-6 else None
     via = blur_via_interp_parts(src_fps, eff_fps, speed, blur, blend_count,
-                                blur_fps, interp, setpts_part)
+                                blur_fps, interp, setpts_part,
+                                blur_mode, blur_decay)
     if via:
         via_parts, n = via
         parts += via_parts
     else:
         if n >= 2:
-            weights = " ".join(["1"] * n)
+            weights = tmix_weights(n, blur_mode, blur_decay)
             parts.append(f"tmix=frames={n}:weights='{weights}'")
         if setpts_part:
             parts.append(setpts_part)
@@ -436,11 +456,13 @@ def video_codec_args(fmt, crf, encoder="cpu"):
 
 def build_single_cmd(src, dst, start, end, speed, out_fps, blur, blend_count,
                      width, crop, volume, mute, crf, fmt, src_info, interp="blend",
-                     blur_fps=0, encoder="cpu"):
+                     blur_fps=0, encoder="cpu", blur_mode="equal",
+                     blur_decay=2.5):
     target = width if isinstance(width, tuple) else (width, 0)
     vf, info = build_video_filter(src_info.get("fps", 0), out_fps, speed, blur,
                                   blend_count, target[0], crop, fmt,
-                                  target_size=target, interp=interp, blur_fps=blur_fps)
+                                  target_size=target, interp=interp, blur_fps=blur_fps,
+                                  blur_mode=blur_mode, blur_decay=blur_decay)
     cmd = [FFMPEG, "-hide_banner", "-y"]
     if start > 0:
         cmd += ["-ss", f"{start:.3f}"]
@@ -748,7 +770,8 @@ def run_rife_export(src, dst, start, end, speed, out_fps, width, crop,
                     volume, mute, crf, fmt, src_info,
                     progress_cb, status_cb, register,
                     blur=True, blend_count=0, blur_fps=0, encoder="cpu",
-                    frame_format="JPEG 高画質"):
+                    frame_format="JPEG 高画質", blur_mode="equal",
+                    blur_decay=2.5):
     """フレーム分解 → RIFEで生成 → 再結合。単体動画専用。
     blur_fps 指定時は中間fpsまで補完してから混ぜて出力fpsに戻す (ブラー)。"""
     exe, model = find_rife()
@@ -811,7 +834,7 @@ def run_rife_export(src, dst, start, end, speed, out_fps, width, crop,
                "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", src]
         down_parts = []
         if via_blur and blend_n >= 2:
-            weights = " ".join(["1"] * blend_n)
+            weights = tmix_weights(blend_n, blur_mode, blur_decay)
             down_parts.append(f"tmix=frames={blend_n}:weights='{weights}'")
         down_parts.append(f"fps={eff_out:.3f}")
         if fmt == "gif":
@@ -1149,7 +1172,8 @@ def parse_timeline(path):
 
 
 def build_timeline_cmd(timeline, dst, out_fps, blur, blend_count, width,
-                       volume, crf, fmt="mp4", interp="blend", blur_fps=0, encoder="cpu"):
+                       volume, crf, fmt="mp4", interp="blend", blur_fps=0,
+                       encoder="cpu", blur_mode="equal", blur_decay=2.5):
     """タイムラインのクリップ列を1本に連結して書き出す ffmpeg コマンド。
     各クリップに速度・fps圧縮・フレームブレンドブラーを個別適用する。"""
     clips = [c for c in timeline["clips"] if c["duration"] > 0]
@@ -1211,12 +1235,12 @@ def build_timeline_cmd(timeline, dst, out_fps, blur, blend_count, width,
                       f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2"]
             via = blur_via_interp_parts(
                 src_fps, eff_fps, speed, blur, blend_count, blur_fps, interp,
-                f"setpts=(PTS-STARTPTS)/{speed:.6f}")
+                f"setpts=(PTS-STARTPTS)/{speed:.6f}", blur_mode, blur_decay)
             if via:
                 vparts += via[0]
             else:
                 if n >= 2:
-                    weights = " ".join(["1"] * n)
+                    weights = tmix_weights(n, blur_mode, blur_decay)
                     vparts.append(f"tmix=frames={n}:weights='{weights}'")
                 vparts.append(f"setpts=(PTS-STARTPTS)/{speed:.6f}")
                 vparts.append(interp_filter_part(eff_fps, step, interp))
@@ -1291,7 +1315,8 @@ def _timeline_dims(timeline, width, fmt, out_fps):
 
 
 def build_segment_cmd(clip, seg_path, tw, th, eff_fps, blur, blend_count,
-                      volume, crf, interp, blur_fps, encoder):
+                      volume, crf, interp, blur_fps, encoder,
+                      blur_mode="equal", blur_decay=2.5):
     """1クリップ分だけを書き出すコマンド。入力シークで必要部分だけ読む。"""
     dur = clip["duration"]
     cmd = [FFMPEG, "-hide_banner", "-y"]
@@ -1320,12 +1345,12 @@ def build_segment_cmd(clip, seg_path, tw, th, eff_fps, blur, blend_count,
                   f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2"]
         via = blur_via_interp_parts(
             src_fps, eff_fps, speed, blur, blend_count, blur_fps, interp,
-            f"setpts=(PTS-STARTPTS)/{speed:.6f}")
+            f"setpts=(PTS-STARTPTS)/{speed:.6f}", blur_mode, blur_decay)
         if via:
             vparts += via[0]
         else:
             if n >= 2:
-                weights = " ".join(["1"] * n)
+                weights = tmix_weights(n, blur_mode, blur_decay)
                 vparts.append(f"tmix=frames={n}:weights='{weights}'")
             vparts.append(f"setpts=(PTS-STARTPTS)/{speed:.6f}")
             vparts.append(interp_filter_part(eff_fps, step, interp))
@@ -1357,7 +1382,8 @@ def build_segment_cmd(clip, seg_path, tw, th, eff_fps, blur, blend_count,
 
 def run_rife_segment(clip, seg_path, tw, th, eff_fps, blur, blend_count,
                      volume, crf, blur_fps, encoder, frame_format,
-                     progress_cb, base, span, status_cb, register, work_dir):
+                     progress_cb, base, span, status_cb, register, work_dir,
+                     blur_mode="equal", blur_decay=2.5):
     """1クリップをRIFE補完してセグメント動画にする。使ったエンコーダーを返す。
     補完が不要なクリップ (高速再生でコマが足りている等) は通常処理に落とす。"""
     exe, model = find_rife()
@@ -1372,7 +1398,7 @@ def run_rife_segment(clip, seg_path, tw, th, eff_fps, blur, blend_count,
     if inter_fps <= src_fps * speed * 1.01:
         cmd = build_segment_cmd(clip, seg_path, tw, th, eff_fps, blur,
                                 blend_count, volume, crf, "blend", blur_fps,
-                                encoder)
+                                encoder, blur_mode, blur_decay)
         try:
             _run_stage(cmd, register, progress_cb, base, span, dur,
                        status_cb=status_cb,
@@ -1433,7 +1459,7 @@ def run_rife_segment(clip, seg_path, tw, th, eff_fps, blur, blend_count,
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
     vparts = []
     if via_blur and blend_n >= 2:
-        weights = " ".join(["1"] * blend_n)
+        weights = tmix_weights(blend_n, blur_mode, blur_decay)
         vparts.append(f"tmix=frames={blend_n}:weights='{weights}'")
     vparts += [f"fps={eff_fps:.3f}", "format=yuv420p", "setsar=1",
                "tpad=stop_mode=clone:stop=-1",
@@ -1475,7 +1501,8 @@ def run_rife_segment(clip, seg_path, tw, th, eff_fps, blur, blend_count,
 def run_timeline_export(timeline, dst, out_fps, blur, blend_count, width,
                         volume, crf, fmt, interp, blur_fps, encoder,
                         progress_cb, status_cb, register,
-                        frame_format="JPEG 高画質"):
+                        frame_format="JPEG 高画質", blur_mode="equal",
+                        blur_decay=2.5):
     """クリップを1つずつ順番に書き出してから連結する。
     全クリップを1つのフィルタグラフに載せると、49クリップ級では
     同時デコードと補完でメモリ/スレッドが破綻して落ちるため。"""
@@ -1497,14 +1524,15 @@ def run_timeline_export(timeline, dst, out_fps, blur, blend_count, width,
                     use_encoder = run_rife_segment(
                         clip, seg_path, tw, th, eff_fps, blur, blend_count,
                         volume, crf, blur_fps, use_encoder, frame_format,
-                        progress_cb, base, span, status_cb, register, work_dir)
+                        progress_cb, base, span, status_cb, register, work_dir,
+                        blur_mode, blur_decay)
                 finally:
                     shutil.rmtree(work_dir, ignore_errors=True)
             else:
                 cmd = build_segment_cmd(
                     clip, seg_path, tw, th, eff_fps, blur, blend_count,
                     volume, crf, "blend" if interp == "rife" else interp,
-                    blur_fps, use_encoder)
+                    blur_fps, use_encoder, blur_mode, blur_decay)
                 try:
                     _run_stage(cmd, register, progress_cb, base, span,
                                clip["duration"], status_cb=status_cb,
@@ -1574,6 +1602,8 @@ def run_timeline_export(timeline, dst, out_fps, blur, blend_count, width,
 # ---------------------------------------------------------------- GUI 共通
 INTERP_MODES = {"ブレンド補完": "blend", "モーション補完": "mci",
                 "AI補完 (RIFE)": "rife", "補完なし": "none"}
+BLUR_MODES = {"均等": "equal", "ブラーモード": "decay"}
+BLUR_DECAYS = {"弱い": 1.6, "標準": 2.5, "強い": 3.6}
 VIDEO_TYPES = [("動画", "*.mp4 *.mov *.mkv *.webm *.avi *.m4v *.ts *.wmv"),
                ("すべて", "*.*")]
 IMAGE_TYPES = [("画像", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"), ("すべて", "*.*")]
@@ -1861,6 +1891,22 @@ def add_settings(parent, row, fps_values, with_speed=False, with_crop=False):
                  values=["自動", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48", "64"]
                  ).grid(row=row, column=2, sticky="w")
     ttk.Label(parent, text="枚ブレンド").grid(row=row, column=3, sticky="w")
+    row += 1
+    label(row, "ブラー方式")
+    default_mode = str(CONFIG.get("blur_mode", "均等"))
+    v["blur_mode"] = tk.StringVar(
+        value=default_mode if default_mode in BLUR_MODES else "均等")
+    ttk.Combobox(parent, textvariable=v["blur_mode"], width=14,
+                 state="readonly", values=list(BLUR_MODES)
+                 ).grid(row=row, column=1, sticky="w", pady=2)
+    default_decay = str(CONFIG.get("blur_decay", "標準"))
+    v["blur_decay"] = tk.StringVar(
+        value=default_decay if default_decay in BLUR_DECAYS else "標準")
+    ttk.Combobox(parent, textvariable=v["blur_decay"], width=8,
+                 state="readonly", values=list(BLUR_DECAYS)
+                 ).grid(row=row, column=2, sticky="w", pady=2)
+    ttk.Label(parent, text="ブラーモード=残像 (減衰の強さ)").grid(
+        row=row, column=3, sticky="w")
     row += 1
     label(row, "コマ補完")
     v["interp"] = tk.StringVar(value="ブレンド補完")
@@ -3255,6 +3301,8 @@ class VideoTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
             "crf": int(self.vars["crf"].get()),
             "fmt": self.vars["fmt"].get(),
             "interp": INTERP_MODES[self.vars["interp"].get()],
+            "blur_mode": BLUR_MODES[self.vars["blur_mode"].get()],
+            "blur_decay": BLUR_DECAYS[self.vars["blur_decay"].get()],
             "blur_fps": parse_fps_var(self.vars["blur_fps"].get()),
             "encoder": "nvenc" if "NVENC" in self.vars["encoder"].get() else "cpu",
             "frame_format": self.vars["frame_format"].get(),
@@ -3269,16 +3317,18 @@ class VideoTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
         eff = p["out_fps"] or src_fps
         n, step = blend_frames(src_fps, eff, p["speed"], p["blur"], p["blend_count"])
         via = blur_via_interp_parts(src_fps, eff, p["speed"], p["blur"],
-                                    p["blend_count"], p["blur_fps"], p["interp"], None)
+                                    p["blend_count"], p["blur_fps"], p["interp"], None,
+                                    p["blur_mode"], p["blur_decay"])
         if via:
             mode = {"blend": "ブレンド補完", "mci": "モーション補完",
                     "rife": "RIFE (AI) 補完", "none": "補完なし(複製・効果薄い)"}[p["interp"]]
             extra = ""
             if p["interp"] == "rife" and not find_rife()[0]:
                 extra = " ※rife-ncnn-vulkan が未配置です (書き出し時に案内します)"
+            way = "ブラーモード (残像)" if p["blur_mode"] == "decay" else "均等ブレンド"
             self.estimate_var.set(
                 f"{src_fps:g}fps × {p['speed']:g}倍速 → 中間{p['blur_fps']:g}fpsに{mode}"
-                f" → {via[1]}フレーム混ぜて{eff:g}fpsに戻すブラー (1回で完了){extra}")
+                f" → {via[1]}フレームを{way}で混ぜて{eff:g}fpsに戻す (1回で完了){extra}")
         elif n >= 2:
             self.estimate_var.set(
                 f"{src_fps:g}fps × {p['speed']:g}倍速 → {eff:g}fps: "
@@ -3343,9 +3393,11 @@ class VideoTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
                 p["resolution"], p["volume"], p["crf"], fmt, p["interp"],
                 p["blur_fps"], p["encoder"])
         ff = p["frame_format"]
+        bm, bd = p["blur_mode"], p["blur_decay"]
         self.start_job(lambda progress, status, register:
                        run_timeline_export(*args, progress, status, register,
-                                           frame_format=ff), dst)
+                                           frame_format=ff, blur_mode=bm,
+                                           blur_decay=bd), dst)
 
     def export(self):
         if not self.path:
@@ -3391,13 +3443,15 @@ class VideoTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
                     progress, status, register,
                     blur=p["blur"], blend_count=p["blend_count"],
                     blur_fps=p["blur_fps"], encoder=p["encoder"],
-                    frame_format=p["frame_format"]), dst)
+                    frame_format=p["frame_format"], blur_mode=p["blur_mode"],
+                    blur_decay=p["blur_decay"]), dst)
             return
         cmd, _info = build_single_cmd(
             self.path, dst, start, end, p["speed"], p["out_fps"], p["blur"],
             p["blend_count"], p["resolution"], p["crop"], p["volume"], p["mute"],
             p["crf"], p["fmt"], self.info, interp=p["interp"],
-            blur_fps=p["blur_fps"], encoder=p["encoder"])
+            blur_fps=p["blur_fps"], encoder=p["encoder"],
+            blur_mode=p["blur_mode"], blur_decay=p["blur_decay"])
         self.start_export(cmd, (end - start) / p["speed"], dst)
 
 
@@ -3594,6 +3648,8 @@ class ResolveTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
                 self._resolve_encoder(
                     "nvenc" if "NVENC" in self.vars["encoder"].get() else "cpu"))
         ff = self.vars["frame_format"].get()
+        bm = BLUR_MODES[self.vars["blur_mode"].get()]
+        bd = BLUR_DECAYS[self.vars["blur_decay"].get()]
         if interp == "rife" and not find_rife()[0]:
             if messagebox.askyesno(
                     "RIFE が未配置です",
@@ -3604,7 +3660,8 @@ class ResolveTab(ttk.Frame, ExportMixin, PreviewPlaybackMixin):
             return
         self.start_job(lambda progress, status, register:
                        run_timeline_export(*args, progress, status, register,
-                                           frame_format=ff), dst)
+                                           frame_format=ff, blur_mode=bm,
+                                           blur_decay=bd), dst)
 
 
 
@@ -3660,6 +3717,12 @@ class SettingsTab(ttk.Frame):
         row = self._combo_row(row, "ブレンド枚数初期値", "blend_count",
                               ["自動", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48", "64"],
                               "モーションブラーで混ぜるフレーム数")
+        row = self._combo_row(row, "ブラー方式初期値", "blur_mode",
+                              list(BLUR_MODES),
+                              "ブラーモードは最新を濃く、古いほど薄い残像")
+        row = self._combo_row(row, "残像の減衰初期値", "blur_decay",
+                              list(BLUR_DECAYS),
+                              "ブラーモードで古いフレームが薄くなる速さ")
         row = self._combo_row(row, "中間fps初期値", "blur_fps",
                               ["なし", "120", "240", "480", "960"],
                               "補完→混ぜて戻すブラー用")
