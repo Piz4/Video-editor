@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import webbrowser
 import tkinter as tk
 import urllib.parse
@@ -34,7 +35,7 @@ except ImportError:  # start.bat が入れる想定。無い場合は案内し�
                          "python -m pip install Pillow imageio-ffmpeg")
     sys.exit(1)
 
-RELEASE = 3  # 公開配布のたびに +1 する (旧Release 20までがプレリリース)
+RELEASE = 4  # 公開配布のたびに +1 する (旧Release 20までがプレリリース)
 APP_NAME = f"VideoEditor Release {RELEASE}"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -550,6 +551,54 @@ def _error_tail(lines):
     return "\n".join(out)
 
 
+def write_error_log(title, detail="", cmd=None, returncode=None, tail=None):
+    """書き出し失敗の詳細をアプリフォルダの export_error.log に追記する。
+    問い合わせ対応用。書けなければ空文字を返す (本処理は止めない)。"""
+    path = os.path.join(APP_DIR, "export_error.log")
+    try:
+        lines = ["", "=" * 72,
+                 f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {APP_NAME}",
+                 f"stage: {title}"]
+        if returncode is not None:
+            lines.append(f"returncode: {returncode}")
+        lines.append(f"python: {sys.version.split()[0]} ({sys.executable})")
+        lines.append(f"app_dir: {APP_DIR}")
+        lines.append(f"ffmpeg: {FFMPEG}")
+        lines.append(f"temp_folder config: {CONFIG.get('temp_folder', '')!r}")
+        lines.append(f"frame_format config: {CONFIG.get('frame_format', '')!r}")
+        for label, folder in (("app_dir", APP_DIR),
+                              ("temp_base", (CONFIG.get("temp_folder") or "").strip()
+                               or tempfile.gettempdir())):
+            try:
+                usage = shutil.disk_usage(folder)
+                lines.append(f"disk {label}: free {usage.free / 1e9:.1f}GB / "
+                             f"total {usage.total / 1e9:.1f}GB ({folder})")
+            except Exception:
+                pass
+        if cmd:
+            lines.append("command: " + " ".join(str(a) for a in cmd))
+        if detail:
+            lines.append("detail:\n" + str(detail))
+        if tail:
+            lines.append("--- output tail ---")
+            lines.extend(tail[-200:])
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+    except Exception:
+        return ""
+
+
+def _logged_error(title, detail, cmd=None, returncode=None, tail=None):
+    path = write_error_log(title, detail, cmd, returncode, tail)
+    msg = str(detail) if detail else f"終了コード {returncode}"
+    if path:
+        msg += f"\n詳細ログ: {path}"
+    err = RuntimeError(msg)
+    err._logged = True
+    err.returncode = returncode
+    return err
+
 
 def _fmt_eta(sec):
     if sec is None or sec < 0 or sec != sec or sec == float("inf"):
@@ -603,7 +652,8 @@ def _with_stats_period(cmd):
 
 
 def _run_stage(cmd, register, progress_cb=None, base=0.0, span=0.0,
-               total_sec=0.0, status_cb=None, label="", total_frames=0):
+               total_sec=0.0, status_cb=None, label="", total_frames=0,
+               _retry=True):
     cmd = _with_stats_period(cmd)
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace",
@@ -613,7 +663,7 @@ def _run_stage(cmd, register, progress_cb=None, base=0.0, span=0.0,
     started = time.time()
     last_status = 0.0
     for line in proc.stderr:
-        tail.append(line.rstrip()); tail = tail[-40:]
+        tail.append(line.rstrip()); tail = tail[-200:]
         stats = _parse_ffmpeg_stats(line)
         if not stats:
             continue
@@ -640,9 +690,46 @@ def _run_stage(cmd, register, progress_cb=None, base=0.0, span=0.0,
                                     eta))
     rc = proc.wait()
     register(None)
+    if rc in (3221225477, -1073741819) and _retry and "-threads" not in cmd:
+        # 一部環境で ffmpeg 9.0.2 が多スレッド処理中にアクセス違反で落ちる。
+        # 分解・結合など全工程で、単一スレッドで1回だけやり直す。
+        write_error_log(label or "ffmpeg stage",
+                        "アクセス違反のため単一スレッドで再試行します",
+                        cmd, rc, tail)
+        if status_cb:
+            status_cb("ffmpegがクラッシュしたため単一スレッドで再試行中…")
+        retry_cmd = [cmd[0], "-threads", "1", "-filter_threads", "1"] + list(cmd[1:])
+        return _run_stage(retry_cmd, register, progress_cb, base, span,
+                          total_sec, status_cb, label, total_frames,
+                          _retry=False)
     if rc != 0:
-        raise RuntimeError(_error_tail(tail) or f"終了コード {rc}")
+        raise _logged_error(label or "ffmpeg stage",
+                            _error_tail(tail) or f"終了コード {rc}",
+                            cmd, rc, tail)
     return rc
+
+
+def _run_extract_stage(cmd, in_dir, register, progress_cb=None, base=0.0,
+                       span=0.0, total_sec=0.0, status_cb=None, label="",
+                       total_frames=0):
+    """RIFE用のフレーム分解。ffmpegがアクセス違反 (0xC0000005) で落ちた
+    環境向けに、途中フレームを消して単一スレッドで1回だけ再試行する。"""
+    try:
+        return _run_stage(cmd, register, progress_cb, base, span, total_sec,
+                          status_cb, label, total_frames)
+    except RuntimeError as e:
+        if getattr(e, "returncode", None) not in (3221225477, -1073741819):
+            raise
+        if status_cb:
+            status_cb("フレーム分解がクラッシュしたため単一スレッドで再試行中…")
+        for path in list_frames(in_dir):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        retry_cmd = [cmd[0], "-threads", "1", "-filter_threads", "1"] + list(cmd[1:])
+        return _run_stage(retry_cmd, register, progress_cb, base, span,
+                          total_sec, status_cb, label, total_frames)
 
 
 def count_frames(folder):
@@ -693,8 +780,13 @@ def _run_rife(exe, model, in_dir, out_dir, target, register,
         time.sleep(0.25)
     register(None)
     if proc.returncode != 0:
-        raise RuntimeError(f"RIFE が終了コード {proc.returncode} で失敗しました。"
-                           "GPUドライバが古いと落ちることがあります。")
+        raise _logged_error(
+            label or "RIFE",
+            f"RIFE が終了コード {proc.returncode} で失敗しました。"
+            "GPUドライバが古いと落ちることがあります。\n"
+            f"input frames: {count_frames(in_dir)}, "
+            f"output frames: {count_frames(out_dir)}, target: {target}",
+            cmd, proc.returncode)
     if status_cb:
         status_cb(_stage_status(label, 1.0, target, target))
 
@@ -811,9 +903,10 @@ def run_rife_export(src, dst, start, end, speed, out_fps, width, crop,
         if qv is not None:
             extract_cmd += ["-q:v", str(qv)]
         extract_cmd.append(os.path.join(in_dir, "%08d." + ext))
-        _run_stage(extract_cmd, register, progress_cb, 0, 15, dur,
-                   status_cb=status_cb, label="1/3 フレームに分解中…",
-                   total_frames=int(dur * src_fps))
+        _run_extract_stage(extract_cmd, in_dir, register, progress_cb, 0, 15,
+                           dur, status_cb=status_cb,
+                           label="1/3 フレームに分解中…",
+                           total_frames=int(dur * src_fps))
         frames = len(list_frames(in_dir))
         if frames < 2:
             raise RuntimeError("フレームが少なすぎます")
@@ -832,7 +925,9 @@ def run_rife_export(src, dst, start, end, speed, out_fps, width, crop,
         cmd = [FFMPEG, "-hide_banner", "-y",
                "-f", "concat", "-safe", "0", "-i", list_path,
                "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", src]
-        down_parts = []
+        # concat入力は既定25fpsのタイムスタンプになるため、生成フレーム数から
+        # 中間fpsの時刻を付け直す。これが無いと出力が240fpsでも動きは約25fpsになる。
+        down_parts = ["settb=AVTB", f"setpts=N/({inter_fps:.3f}*TB)"]
         if via_blur and blend_n >= 2:
             weights = tmix_weights(blend_n, blur_mode, blur_decay)
             down_parts.append(f"tmix=frames={blend_n}:weights='{weights}'")
@@ -1431,10 +1526,10 @@ def run_rife_segment(clip, seg_path, tw, th, eff_fps, blur, blend_count,
     if qv is not None:
         extract_cmd += ["-q:v", str(qv)]
     extract_cmd.append(os.path.join(in_dir, "%08d." + ext))
-    _run_stage(extract_cmd, register, progress_cb, base, span * 0.15, src_dur,
-               status_cb=status_cb,
-               label=f"{clip['name']} フレームに分解中…",
-               total_frames=int(src_dur * src_fps))
+    _run_extract_stage(extract_cmd, in_dir, register, progress_cb, base,
+                       span * 0.15, src_dur, status_cb=status_cb,
+                       label=f"{clip['name']} フレームに分解中…",
+                       total_frames=int(src_dur * src_fps))
     frames = len(list_frames(in_dir))
     if frames < 2:
         raise RuntimeError(f"クリップ {clip['name']} のフレームが少なすぎます")
@@ -1457,7 +1552,7 @@ def run_rife_segment(clip, seg_path, tw, th, eff_fps, blur, blend_count,
     else:
         cmd += ["-f", "lavfi", "-t", f"{dur:.3f}",
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-    vparts = []
+    vparts = ["settb=AVTB", f"setpts=N/({inter_fps:.3f}*TB)"]
     if via_blur and blend_n >= 2:
         weights = tmix_weights(blend_n, blur_mode, blur_decay)
         vparts.append(f"tmix=frames={blend_n}:weights='{weights}'")
@@ -1781,7 +1876,13 @@ class ExportMixin:
             else:
                 self.ui_queue.put(("done", (False, "出力ファイルができませんでした", dst)))
         except Exception as e:
-            msg = "キャンセルしました" if self._cancelled else str(e)
+            if self._cancelled:
+                msg = "キャンセルしました"
+            elif getattr(e, "_logged", False):
+                msg = str(e)
+            else:
+                path = write_error_log("export job", traceback.format_exc())
+                msg = str(e) + (f"\n詳細ログ: {path}" if path else "")
             self.ui_queue.put(("done", (False, msg, dst)))
         finally:
             self._finish_output(dst, backup, ok)
@@ -1808,7 +1909,7 @@ class ExportMixin:
                     creationflags=CREATE_NO_WINDOW)
                 for line in self.proc.stderr:
                     tail.append(line.rstrip())
-                    tail = tail[-30:]
+                    tail = tail[-200:]
                     stats = _parse_ffmpeg_stats(line)
                     if stats and total_sec > 0 and stats.get("time") is not None:
                         frac = min(0.99, stats["time"] / total_sec)
@@ -1841,7 +1942,10 @@ class ExportMixin:
                         os.remove(dst)
                     continue
                 self._finish_output(dst, backup, False)
-                msg = _error_tail(tail) or f"ffmpeg が終了コード {rc} で失敗しました"
+                msg = str(_logged_error(
+                    "ffmpeg export",
+                    _error_tail(tail) or f"ffmpeg が終了コード {rc} で失敗しました",
+                    cur, rc, tail))
                 self.ui_queue.put(("done", (False, msg, dst)))
                 return
             except Exception as e:
@@ -1850,7 +1954,12 @@ class ExportMixin:
                         os.remove(dst)
                     continue
                 self._finish_output(dst, backup, False)
-                msg = "キャンセルしました" if self._cancelled else str(e)
+                if self._cancelled:
+                    msg = "キャンセルしました"
+                else:
+                    path = write_error_log("ffmpeg export",
+                                           traceback.format_exc(), cur)
+                    msg = str(e) + (f"\n詳細ログ: {path}" if path else "")
                 self.ui_queue.put(("done", (False, msg, dst)))
                 return
             finally:

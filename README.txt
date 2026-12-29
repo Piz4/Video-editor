@@ -1,4 +1,4 @@
-VideoEditor Release 3
+VideoEditor Release 4
 ======================
 
 ■ 起動方法
